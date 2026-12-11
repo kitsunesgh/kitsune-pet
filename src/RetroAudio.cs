@@ -12,31 +12,56 @@ namespace KitsunePet
         public static void PlayHappy()
         {
             if (!Enabled) return;
-            PlayNotes(new[] { 660.0, 880.0, 1174.0 }, 55, 0.14);
+            PlayNotes(new[] { 660.0, 880.0, 1174.0 }, 52, 0.13);
         }
 
         public static void PlayJump()
         {
             if (!Enabled) return;
-            PlaySweep(360.0, 740.0, 95, 0.11);
+            PlaySweep(360.0, 740.0, 90, 0.11);
         }
 
         public static void PlayEat()
         {
             if (!Enabled) return;
-            PlayNotes(new[] { 520.0, 640.0, 780.0 }, 45, 0.13);
+            PlayNotes(new[] { 520.0, 640.0, 780.0 }, 42, 0.12);
         }
 
         public static void PlayPeek()
         {
             if (!Enabled) return;
-            PlayNotes(new[] { 740.0, 988.0 }, 50, 0.10);
+            PlayNotes(new[] { 740.0, 988.0 }, 48, 0.10);
         }
 
         public static void PlayPickup()
         {
             if (!Enabled) return;
-            PlaySweep(440.0, 620.0, 70, 0.11);
+            PlaySweep(440.0, 640.0, 68, 0.11);
+        }
+
+        public static void PlayBonk()
+        {
+            if (!Enabled) return;
+            // Comic soft bonk + wobbly dizzy chime when landing from high up
+            PlayNotes(new[] { 220.0, 155.0, 420.0, 340.0, 460.0 }, 52, 0.14);
+        }
+
+        public static void PlayStartle()
+        {
+            if (!Enabled) return;
+            PlaySweep(520.0, 1120.0, 75, 0.12);
+        }
+
+        public static void PlaySneeze()
+        {
+            if (!Enabled) return;
+            PlayNotes(new[] { 680.0, 1080.0, 420.0 }, 38, 0.11);
+        }
+
+        public static void PlayStretch()
+        {
+            if (!Enabled) return;
+            PlaySweep(300.0, 490.0, 140, 0.09);
         }
 
         private static void PlayNotes(double[] freqs, int noteMs, double vol)
@@ -56,10 +81,9 @@ namespace KitsunePet
                         for (int i = 0; i < samplesPerNote; i++)
                         {
                             double t = (double)i / sampleRate;
-                            double env = 1.0 - ((double)i / samplesPerNote) * 0.7;
-                            // Soft triangle/square hybrid for cozy retro warmth
-                            double wave = Math.Sin(2.0 * Math.PI * f * t) * 0.7 +
-                                          (Math.Sin(2.0 * Math.PI * f * t) >= 0 ? 0.3 : -0.3);
+                            double env = 1.0 - ((double)i / samplesPerNote) * 0.72;
+                            double wave = Math.Sin(2.0 * Math.PI * f * t) * 0.75 +
+                                          (Math.Sin(2.0 * Math.PI * f * t) >= 0 ? 0.25 : -0.25);
                             short sample = (short)(wave * env * vol * 32767.0);
                             ms.WriteByte((byte)(sample & 0xFF));
                             ms.WriteByte((byte)((sample >> 8) & 0xFF));
