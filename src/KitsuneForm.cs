@@ -22,10 +22,11 @@ namespace KitsunePet
         GoingToHide,
         Hidden,
         Peeking,
+        WindowPeek,
         ChaseCursor,
         ChaseButterfly,
         ChaseBerry,
-        Vibing
+        AppInteract
     }
 
     internal sealed class Particle
@@ -44,13 +45,26 @@ namespace KitsunePet
     internal sealed class ButterflyItem
     {
         public float X, Y, BaseY, SpeedX, Phase, Life;
-        public bool FacingRight;
     }
 
     public sealed class KitsuneForm : Form
     {
         [DllImport("user32.dll")]
         private static extern bool GetCursorPos(out Point lpPoint);
+
+        [DllImport("user32.dll")]
+        private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll")]
+        private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+
+        private const int GWL_EXSTYLE = -20;
+        private const int WS_EX_TRANSPARENT = 0x00000020;
+        private const int WS_EX_TOOLWINDOW = 0x00000080;
+        private const int WS_EX_LAYERED = 0x00080000;
+        private const int WS_EX_NOACTIVATE = 0x08000000;
+        private const int WM_MOUSEACTIVATE = 0x0021;
+        private const int MA_NOACTIVATE = 3;
 
         private static readonly Color ChromaKey = Color.FromArgb(255, 1, 2, 3);
 
@@ -62,23 +76,26 @@ namespace KitsunePet
         private readonly ContextMenuStrip _menu;
 
         // Settings
-        private int _pixelScale = 4; // 24 * 4 = 96px default
+        private int _pixelScale = 3; // 32*3 = 96px wide, 24*3 = 72px tall (sleek proportions!)
         private bool _climbWindows = true;
+        private bool _clickThroughActive = true;
         private ToolStripMenuItem _miClimb;
         private ToolStripMenuItem _miSound;
-        private ToolStripMenuItem _miHideToggle;
 
-        // Fox Physics & State
+        // Multi-monitor virtual desktop bounds (World Coordinates)
+        private Rectangle _virtualBounds;
+
+        // Fox Physics & State (stored in Desktop World Coordinates!)
         private FoxState _state = FoxState.Walk;
         private float _x, _y, _vx, _vy;
         private bool _facingRight = true;
         private float _stateTimer = 3.0f;
         private float _animTime = 0f;
-        private float _blinkTimer = 3.5f;
+        private float _blinkTimer = 3.2f;
         private float _particleTimer = 0f;
-        private int _hideSide = 1; // -1 left edge, +1 right edge
-        private float _targetX = 0f;
-        private float _targetY = 0f;
+        private int _hideSide = 1; // -1 far left monitor edge, +1 far right monitor edge
+        private AppKind _currentSurfaceApp = AppKind.Other;
+        private IntPtr _currentWindowHandle = IntPtr.Zero;
 
         // Mouse Interaction Tracking
         private bool _dragging = false;
@@ -89,20 +106,18 @@ namespace KitsunePet
         private float _petRubDistance = 0f;
         private float _petCooldown = 0f;
 
-        // Toys & Particles
+        // Toys & Particles (Desktop World Coordinates)
         private readonly List<Particle> _particles = new List<Particle>();
         private BerryItem _berry = null;
         private ButterflyItem _butterfly = null;
 
-        private int SpritePx { get { return 24 * _pixelScale; } }
-        private Rectangle WorkArea { get { return Screen.PrimaryScreen.WorkingArea; } }
-        private Rectangle FullBounds { get { return Screen.PrimaryScreen.Bounds; } }
+        private int FoxW { get { return 32 * _pixelScale; } }
+        private int FoxH { get { return 24 * _pixelScale; } }
 
         public KitsuneForm()
         {
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
-            Bounds = FullBounds;
             TopMost = true;
             ShowInTaskbar = false;
             BackColor = ChromaKey;
@@ -110,10 +125,13 @@ namespace KitsunePet
             DoubleBuffered = true;
             SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint, true);
 
-            // Spawn fox gracefully on the taskbar
-            _x = WorkArea.Width * 0.45f;
-            _y = WorkArea.Bottom - SpritePx;
-            _vx = 90f;
+            SyncVirtualScreenBounds();
+
+            // Spawn fox on primary monitor taskbar
+            Rectangle primaryWork = Screen.PrimaryScreen.WorkingArea;
+            _x = primaryWork.Left + primaryWork.Width * 0.42f;
+            _y = primaryWork.Bottom - FoxH;
+            _vx = 95f;
             _state = FoxState.Walk;
             _stateTimer = 4f;
 
@@ -123,7 +141,7 @@ namespace KitsunePet
             _trayIcon = new NotifyIcon
             {
                 Icon = FoxSprites.CreateTrayIcon(),
-                Text = "Kitsune — Masaüstü Piksel Tilkin",
+                Text = "Kitsune — Masaüstü Piksel Tilkin (Çoklu Ekran)",
                 ContextMenuStrip = _menu,
                 Visible = true
             };
@@ -133,11 +151,11 @@ namespace KitsunePet
             MouseMove += OnFoxMouseMove;
             MouseUp += OnFoxMouseUp;
 
-            _windowScanTimer = new Timer { Interval = 350 };
+            _windowScanTimer = new Timer { Interval = 320 };
             _windowScanTimer.Tick += (s, e) =>
             {
+                SyncVirtualScreenBounds();
                 if (_climbWindows) _scanner.Refresh(Handle);
-                // Keep topmost smoothly without stealing focus
                 if (!TopMost) TopMost = true;
             };
             _windowScanTimer.Start();
@@ -150,14 +168,52 @@ namespace KitsunePet
             _scanner.Refresh(Handle);
         }
 
+        protected override bool ShowWithoutActivation
+        {
+            get { return true; }
+        }
+
         protected override CreateParams CreateParams
         {
             get
             {
                 CreateParams cp = base.CreateParams;
-                cp.ExStyle |= 0x80; // WS_EX_TOOLWINDOW (hide from Alt+Tab!)
+                // True non-intrusive click-through overlay that NEVER steals focus or blocks Alt+Tab!
+                cp.ExStyle |= WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
                 return cp;
             }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            // Never steal focus from the user's active app/game when interacting with the fox
+            if (m.Msg == WM_MOUSEACTIVATE)
+            {
+                m.Result = (IntPtr)MA_NOACTIVATE;
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        private void SyncVirtualScreenBounds()
+        {
+            Rectangle vs = SystemInformation.VirtualScreen;
+            if (vs != _virtualBounds)
+            {
+                _virtualBounds = vs;
+                Bounds = vs;
+            }
+        }
+
+        // Dynamic OS-level click-through: 100% pass-through everywhere EXCEPT directly over the fox!
+        private void SetClickThrough(bool passThrough)
+        {
+            if (passThrough == _clickThroughActive || !IsHandleCreated) return;
+            _clickThroughActive = passThrough;
+            int ex = GetWindowLong(Handle, GWL_EXSTYLE);
+            if (passThrough) ex |= WS_EX_TRANSPARENT;
+            else ex &= ~WS_EX_TRANSPARENT;
+            SetWindowLong(Handle, GWL_EXSTYLE, ex);
         }
 
         private ContextMenuStrip BuildContextMenu()
@@ -167,8 +223,8 @@ namespace KitsunePet
             m.Items.Add("Çilek At (Mama Ver)", null, (s, e) => SpawnBerry(null));
             m.Items.Add("Kelebek Sal", null, (s, e) => SpawnButterfly());
             m.Items.Add("Pencereye Zıpla", null, (s, e) => TryJumpToWindow(true));
-            _miHideToggle = new ToolStripMenuItem("Saklan / Geri Çağır", null, (s, e) => ToggleHide());
-            m.Items.Add(_miHideToggle);
+            m.Items.Add("Diğer Ekrana Geç", null, (s, e) => JumpToOtherMonitor());
+            m.Items.Add("Saklan / Geri Çağır", null, (s, e) => ToggleHide());
             m.Items.Add("Uyu / Uyandır", null, (s, e) => ToggleSleep());
             m.Items.Add(new ToolStripSeparator());
 
@@ -181,9 +237,9 @@ namespace KitsunePet
             m.Items.Add(_miSound);
 
             ToolStripMenuItem sizeMenu = new ToolStripMenuItem("Tilki Boyutu");
-            sizeMenu.DropDownItems.Add("Küçük (3x)", null, (s, e) => SetScale(3));
-            sizeMenu.DropDownItems.Add("Orta (4x)", null, (s, e) => SetScale(4));
-            sizeMenu.DropDownItems.Add("Büyük (5x)", null, (s, e) => SetScale(5));
+            sizeMenu.DropDownItems.Add("Küçük (2x)", null, (s, e) => SetScale(2));
+            sizeMenu.DropDownItems.Add("Orta (3x)", null, (s, e) => SetScale(3));
+            sizeMenu.DropDownItems.Add("Büyük (4x)", null, (s, e) => SetScale(4));
             m.Items.Add(sizeMenu);
 
             m.Items.Add(new ToolStripSeparator());
@@ -193,18 +249,69 @@ namespace KitsunePet
 
         private void SetScale(int nextScale)
         {
-            float bottom = _y + SpritePx;
+            float bottom = _y + FoxH;
             _pixelScale = nextScale;
-            _y = bottom - SpritePx;
+            _y = bottom - FoxH;
         }
 
-        private RectangleF FoxRect
+        private RectangleF FoxWorldRect
         {
-            get { return new RectangleF(_x, _y, SpritePx, SpritePx); }
+            get { return new RectangleF(_x + FoxW * 0.08f, _y + FoxH * 0.08f, FoxW * 0.84f, FoxH * 0.88f); }
+        }
+
+        private Screen GetMonitorAt(float worldX, float worldY)
+        {
+            Screen[] screens = Screen.AllScreens;
+            for (int i = 0; i < screens.Length; i++)
+            {
+                if (screens[i].Bounds.Contains((int)worldX, (int)worldY))
+                    return screens[i];
+            }
+            // Closest horizontal monitor fallback
+            Screen best = Screen.PrimaryScreen;
+            float bestDist = float.MaxValue;
+            for (int i = 0; i < screens.Length; i++)
+            {
+                float cx = screens[i].Bounds.Left + screens[i].Bounds.Width * 0.5f;
+                float d = Math.Abs(cx - worldX);
+                if (d < bestDist) { bestDist = d; best = screens[i]; }
+            }
+            return best;
+        }
+
+        private void JumpToOtherMonitor()
+        {
+            Screen[] screens = Screen.AllScreens;
+            if (screens.Length < 2)
+            {
+                TryJumpToWindow(true);
+                return;
+            }
+            Screen cur = GetMonitorAt(_x + FoxW * 0.5f, _y + FoxH * 0.5f);
+            Screen next = screens[0];
+            for (int i = 0; i < screens.Length; i++)
+            {
+                if (screens[i].DeviceName != cur.DeviceName)
+                {
+                    next = screens[i];
+                    break;
+                }
+            }
+            Rectangle w = next.WorkingArea;
+            _x = w.Left + w.Width * 0.45f;
+            _y = w.Top + 40;
+            _vx = _rng.Next(-120, 121);
+            _vy = -120f;
+            _state = FoxState.Fall;
+            _currentWindowHandle = IntPtr.Zero;
+            _currentSurfaceApp = AppKind.Other;
+            RetroAudio.PlayJump();
+            SpawnExclaim();
         }
 
         private void OnFoxMouseDown(object sender, MouseEventArgs e)
         {
+            Point worldPt = new Point(e.X + _virtualBounds.Left, e.Y + _virtualBounds.Top);
             if (e.Button == MouseButtons.Left)
             {
                 if (_state == FoxState.Peeking)
@@ -212,11 +319,13 @@ namespace KitsunePet
                     CallFoxBack();
                     return;
                 }
-                if (FoxRect.Contains(e.Location))
+                if (FoxWorldRect.Contains(worldPt))
                 {
                     _dragging = true;
-                    _dragOffset = new Point(e.X - (int)_x, e.Y - (int)_y);
+                    _dragOffset = new Point(worldPt.X - (int)_x, worldPt.Y - (int)_y);
                     _state = FoxState.Carried;
+                    _currentWindowHandle = IntPtr.Zero;
+                    _currentSurfaceApp = AppKind.Other;
                     _vx = 0;
                     _vy = 0;
                     RetroAudio.PlayPickup();
@@ -228,8 +337,9 @@ namespace KitsunePet
         {
             if (_dragging)
             {
-                float nx = e.X - _dragOffset.X;
-                float ny = e.Y - _dragOffset.Y;
+                Point worldPt = new Point(e.X + _virtualBounds.Left, e.Y + _virtualBounds.Top);
+                float nx = worldPt.X - _dragOffset.X;
+                float ny = worldPt.Y - _dragOffset.Y;
                 _vx = (nx - _x) * 18f;
                 _vy = (ny - _y) * 18f;
                 if (Math.Abs(_vx) > 20f) _facingRight = _vx > 0;
@@ -243,16 +353,15 @@ namespace KitsunePet
             if (!_dragging) return;
             _dragging = false;
 
-            // Short click without real drag = Pet the fox!
-            if (Math.Abs(_vx) < 40f && Math.Abs(_vy) < 40f && _y >= FindSurfaceBelow(_x + SpritePx * 0.5f, _y + SpritePx) - SpritePx - 12f)
+            float floor = FindSurfaceBelow(_x + FoxW * 0.5f, _y + FoxH, out _currentSurfaceApp, out _currentWindowHandle);
+            if (Math.Abs(_vx) < 42f && Math.Abs(_vy) < 42f && _y >= floor - FoxH - 12f)
             {
                 TriggerPet();
                 return;
             }
 
-            // Otherwise gentle toss with gravity!
             _vx = Math.Max(-520f, Math.Min(520f, _vx));
-            _vy = Math.Max(-520f, Math.Min(260f, _vy));
+            _vy = Math.Max(-480f, Math.Min(260f, _vy));
             _state = FoxState.Fall;
         }
 
@@ -260,28 +369,30 @@ namespace KitsunePet
         {
             if (_state == FoxState.Hidden) CallFoxBack();
             _state = FoxState.Happy;
-            _stateTimer = 2.1f;
+            _stateTimer = 2.0f;
             _vx = 0;
             RetroAudio.PlayHappy();
             for (int i = 0; i < 3; i++)
             {
                 SpawnParticle(
-                    _x + SpritePx * (0.28f + i * 0.22f),
-                    _y + SpritePx * 0.12f,
-                    (_rng.Next(-18, 19)),
-                    -45f - _rng.Next(25),
+                    _x + FoxW * (0.28f + i * 0.22f),
+                    _y + 4,
+                    _rng.Next(-18, 19),
+                    -45f - _rng.Next(24),
                     FoxSprites.GetProp("heart", FoxSprites.HeartSprite),
-                    1.1f + (float)_rng.NextDouble() * 0.4f,
-                    Math.Max(2, _pixelScale - 1));
+                    1.1f + (float)_rng.NextDouble() * 0.35f,
+                    Math.Max(2, _pixelScale));
             }
         }
 
         private void SpawnBerry(Point? pos)
         {
             if (_state == FoxState.Hidden) CallFoxBack();
-            int bx = pos.HasValue ? pos.Value.X : _rng.Next(WorkArea.Left + 90, Math.Max(WorkArea.Left + 120, WorkArea.Right - 90));
-            int by = pos.HasValue ? pos.Value.Y : WorkArea.Top + 80;
-            _berry = new BerryItem { X = bx, Y = by, Vx = _rng.Next(-40, 41), Vy = -60f, OnGround = false };
+            Screen mon = GetMonitorAt(_x + FoxW * 0.5f, _y + FoxH * 0.5f);
+            Rectangle wa = mon.WorkingArea;
+            int bx = pos.HasValue ? pos.Value.X : _rng.Next(wa.Left + 80, Math.Max(wa.Left + 120, wa.Right - 80));
+            int by = pos.HasValue ? pos.Value.Y : wa.Top + 70;
+            _berry = new BerryItem { X = bx, Y = by, Vx = _rng.Next(-45, 46), Vy = -50f, OnGround = false };
             _state = FoxState.ChaseBerry;
             _stateTimer = 14f;
             SpawnExclaim();
@@ -290,18 +401,19 @@ namespace KitsunePet
         private void SpawnButterfly()
         {
             if (_state == FoxState.Hidden) CallFoxBack();
+            Screen mon = GetMonitorAt(_x + FoxW * 0.5f, _y + FoxH * 0.5f);
+            Rectangle wa = mon.WorkingArea;
             bool fromLeft = _rng.Next(2) == 0;
-            float startX = fromLeft ? WorkArea.Left + 24 : WorkArea.Right - 48;
-            float startY = WorkArea.Bottom - SpritePx * 1.9f - _rng.Next(80, 220);
+            float startX = fromLeft ? wa.Left + 24 : wa.Right - 48;
+            float startY = wa.Bottom - FoxH * 2.1f - _rng.Next(60, 210);
             _butterfly = new ButterflyItem
             {
                 X = startX,
                 Y = startY,
                 BaseY = startY,
-                SpeedX = fromLeft ? 105f : -105f,
+                SpeedX = fromLeft ? 112f : -112f,
                 Phase = (float)(_rng.NextDouble() * Math.PI * 2),
-                Life = 16f,
-                FacingRight = fromLeft
+                Life = 15f
             };
             _state = FoxState.ChaseButterfly;
             _stateTimer = 15f;
@@ -310,35 +422,33 @@ namespace KitsunePet
 
         private void ToggleHide()
         {
-            if (_state == FoxState.Hidden || _state == FoxState.Peeking)
-            {
-                CallFoxBack();
-            }
-            else
-            {
-                StartGoingToHide();
-            }
+            if (_state == FoxState.Hidden || _state == FoxState.Peeking) CallFoxBack();
+            else StartGoingToHide();
         }
 
         private void StartGoingToHide()
         {
-            _hideSide = (_x + SpritePx * 0.5f < WorkArea.Width * 0.5f) ? -1 : 1;
+            float mid = _virtualBounds.Left + _virtualBounds.Width * 0.5f;
+            _hideSide = (_x + FoxW * 0.5f < mid) ? -1 : 1;
             _facingRight = _hideSide > 0;
             _state = FoxState.GoingToHide;
-            _stateTimer = 8f;
+            _stateTimer = 9f;
         }
 
         private void CallFoxBack()
         {
             if (_state == FoxState.Hidden || _state == FoxState.Peeking)
             {
+                Screen[] screens = Screen.AllScreens;
+                Screen targetMon = screens[_rng.Next(screens.Length)];
+                Rectangle wa = targetMon.WorkingArea;
                 bool onLeft = _hideSide < 0;
-                _x = onLeft ? WorkArea.Left - SpritePx * 0.4f : WorkArea.Right - SpritePx * 0.6f;
-                _y = WorkArea.Bottom - SpritePx;
+                _x = onLeft ? wa.Left - FoxW * 0.35f : wa.Right - FoxW * 0.65f;
+                _y = wa.Bottom - FoxH;
                 _facingRight = onLeft;
-                _vx = onLeft ? 150f : -150f;
+                _vx = onLeft ? 165f : -165f;
                 _state = FoxState.Run;
-                _stateTimer = 2.2f;
+                _stateTimer = 2.4f;
                 RetroAudio.PlayPeek();
             }
             else
@@ -366,17 +476,21 @@ namespace KitsunePet
         private bool TryJumpToWindow(bool forced)
         {
             if (!_climbWindows || _scanner.Platforms.Count == 0) return false;
-            float foxCenterX = _x + SpritePx * 0.5f;
-            float foxBottom = _y + SpritePx;
+            float foxCenterX = _x + FoxW * 0.5f;
+            float foxBottom = _y + FoxH;
 
             List<WindowPlatform> candidates = new List<WindowPlatform>();
             foreach (WindowPlatform p in _scanner.Platforms)
             {
-                // Prefer reachable platforms above or nearby
+                if (p.Handle == _currentWindowHandle) continue;
                 float dy = foxBottom - p.Top;
-                if (dy > 25f && dy < 540f && (p.Right - p.Left) >= SpritePx * 1.4f)
+                float dx = Math.Abs(((p.Left + p.Right) * 0.5f) - foxCenterX);
+                if (dy > 20f && dy < 580f && dx < 900f && (p.Right - p.Left) >= FoxW * 1.4f)
                 {
+                    // Prioritize foreground or interactive apps (Code, Music, Chat, Browser)!
                     candidates.Add(p);
+                    if (p.IsForeground || p.Kind == AppKind.Code || p.Kind == AppKind.Music || p.Kind == AppKind.Chat)
+                        candidates.Add(p);
                 }
             }
             if (candidates.Count == 0 && forced)
@@ -386,38 +500,43 @@ namespace KitsunePet
             if (candidates.Count == 0) return false;
 
             WindowPlatform pick = candidates[_rng.Next(candidates.Count)];
-            float landX = Math.Max(pick.Left + 6, Math.Min(pick.Right - SpritePx - 6, foxCenterX - SpritePx * 0.5f));
-            if (Math.Abs(landX - _x) > 360f)
+            float landX = Math.Max(pick.Left + 8, Math.Min(pick.Right - FoxW - 8, foxCenterX - FoxW * 0.5f));
+            if (Math.Abs(landX - _x) > 420f)
             {
-                landX = pick.Left + (pick.Right - pick.Left) * 0.5f - SpritePx * 0.5f;
+                landX = pick.Left + (pick.Right - pick.Left) * 0.5f - FoxW * 0.5f;
             }
 
-            _targetX = landX;
-            _targetY = pick.Top - SpritePx;
-            _facingRight = _targetX >= _x;
+            float targetY = pick.Top - FoxH;
+            _facingRight = landX >= _x;
 
-            float heightDiff = Math.Max(40f, (_y - _targetY) + 75f);
+            float heightDiff = Math.Max(45f, (_y - targetY) + 80f);
             _vy = -(float)Math.Sqrt(2f * 1280f * heightDiff);
             float airTime = Math.Max(0.45f, (-_vy * 1.55f) / 1280f);
-            _vx = Math.Max(-420f, Math.Min(420f, (_targetX - _x) / airTime));
+            _vx = Math.Max(-480f, Math.Min(480f, (landX - _x) / airTime));
             _state = FoxState.Jump;
             RetroAudio.PlayJump();
-            SpawnDust(_x + SpritePx * 0.5f, _y + SpritePx - 6);
+            SpawnDust(_x + FoxW * 0.5f, _y + FoxH - 6);
             return true;
         }
 
-        private float FindSurfaceBelow(float centerX, float feetY)
+        private float FindSurfaceBelow(float worldCenterX, float worldFeetY, out AppKind surfaceApp, out IntPtr winHandle)
         {
-            float bestY = WorkArea.Bottom;
+            Screen mon = GetMonitorAt(worldCenterX, worldFeetY);
+            float bestY = mon.WorkingArea.Bottom;
+            surfaceApp = AppKind.Other;
+            winHandle = IntPtr.Zero;
+
             if (_climbWindows)
             {
                 foreach (WindowPlatform p in _scanner.Platforms)
                 {
-                    if (centerX >= p.Left && centerX <= p.Right)
+                    if (worldCenterX >= p.Left && worldCenterX <= p.Right)
                     {
-                        if (p.Top >= feetY - 14f && p.Top < bestY)
+                        if (p.Top >= worldFeetY - 16f && p.Top < bestY)
                         {
                             bestY = p.Top;
+                            surfaceApp = p.Kind;
+                            winHandle = p.Handle;
                         }
                     }
                 }
@@ -443,19 +562,26 @@ namespace KitsunePet
 
         private void SpawnDust(float x, float y)
         {
-            SpawnParticle(x - 10, y - 10, -25, -18, FoxSprites.GetProp("dust", FoxSprites.DustSprite), 0.45f, Math.Max(2, _pixelScale - 1));
-            SpawnParticle(x + 4, y - 10, 25, -18, FoxSprites.GetProp("dust", FoxSprites.DustSprite), 0.45f, Math.Max(2, _pixelScale - 1));
+            SpawnParticle(x - 10, y - 10, -25, -18, FoxSprites.GetProp("dust", FoxSprites.DustSprite), 0.42f, Math.Max(2, _pixelScale));
+            SpawnParticle(x + 4, y - 10, 25, -18, FoxSprites.GetProp("dust", FoxSprites.DustSprite), 0.42f, Math.Max(2, _pixelScale));
         }
 
         private void SpawnExclaim()
         {
-            SpawnParticle(_x + SpritePx * 0.45f, _y - 16, 0, -22, FoxSprites.GetProp("exclaim", FoxSprites.ExclaimSprite), 0.75f, Math.Max(2, _pixelScale - 1));
+            SpawnParticle(_x + FoxW * 0.46f, _y - 14, 0, -22, FoxSprites.GetProp("exclaim", FoxSprites.ExclaimSprite), 0.72f, Math.Max(2, _pixelScale));
         }
 
-        private void UpdateCursorInteractions(float dt)
+        private void UpdateCursorAndClickThrough(float dt)
         {
             Point cur;
             GetCursorPos(out cur);
+
+            // CRITICAL: Only allow mouse hits when cursor is directly over the fox (or dragging or menu open)!
+            // Everywhere else is 100% OS click-through so your work is NEVER interrupted!
+            bool cursorOverFox = (_state != FoxState.Hidden) && FoxWorldRect.Contains(cur);
+            bool menuOpen = _menu != null && _menu.Visible;
+            SetClickThrough(!(cursorOverFox || _dragging || menuOpen));
+
             float moveDist = (float)Math.Sqrt((cur.X - _lastCursor.X) * (cur.X - _lastCursor.X) + (cur.Y - _lastCursor.Y) * (cur.Y - _lastCursor.Y));
             _lastCursor = cur;
 
@@ -475,28 +601,28 @@ namespace KitsunePet
             if (_state != FoxState.Hidden && _state != FoxState.Carried && _state != FoxState.Jump && _state != FoxState.Fall)
             {
                 // Gentle mouse rub over the fox = petting!
-                if (FoxRect.Contains(cur) && moveDist > 2f && moveDist < 45f && _petCooldown <= 0f)
+                if (cursorOverFox && moveDist > 2f && moveDist < 42f && _petCooldown <= 0f)
                 {
                     _petRubDistance += moveDist;
-                    if (_petRubDistance > 110f)
+                    if (_petRubDistance > 115f)
                     {
                         _petRubDistance = 0f;
                         _petCooldown = 3.2f;
                         TriggerPet();
                     }
                 }
-                else if (!FoxRect.Contains(cur))
+                else if (!cursorOverFox)
                 {
                     _petRubDistance = Math.Max(0f, _petRubDistance - dt * 60f);
                 }
 
-                // Rapid mouse shake right next to fox -> playful startled zoomie away!
-                float distToFox = (float)Math.Sqrt((cur.X - (_x + SpritePx * 0.5f)) * (cur.X - (_x + SpritePx * 0.5f)) +
-                                                   (cur.Y - (_y + SpritePx * 0.5f)) * (cur.Y - (_y + SpritePx * 0.5f)));
-                if (distToFox < SpritePx * 1.4f && _cursorShakeEnergy > 950f && _state != FoxState.Run)
+                // Rapid mouse shake next to fox -> startled playful leap!
+                float distToFox = (float)Math.Sqrt((cur.X - (_x + FoxW * 0.5f)) * (cur.X - (_x + FoxW * 0.5f)) +
+                                                   (cur.Y - (_y + FoxH * 0.5f)) * (cur.Y - (_y + FoxH * 0.5f)));
+                if (distToFox < FoxW * 1.15f && _cursorShakeEnergy > 1000f && _state != FoxState.Run)
                 {
                     _cursorShakeEnergy = 0f;
-                    _facingRight = (_x + SpritePx * 0.5f) >= cur.X;
+                    _facingRight = (_x + FoxW * 0.5f) >= cur.X;
                     _vx = _facingRight ? 260f : -260f;
                     _vy = -210f;
                     _state = FoxState.Jump;
@@ -504,11 +630,11 @@ namespace KitsunePet
                     RetroAudio.PlayJump();
                 }
 
-                // Idle cursor for 14s -> curious fox trots over to sniff cursor!
+                // Idle cursor for 14s on same monitor -> curious fox trots over to sit beside cursor!
                 if (_cursorIdleSeconds > 14f && _cursorIdleSeconds < 14.1f &&
                     (_state == FoxState.Idle || _state == FoxState.Walk || _state == FoxState.Sit))
                 {
-                    if (Math.Abs(cur.Y - (_y + SpritePx * 0.6f)) < 160f)
+                    if (Math.Abs(cur.Y - (_y + FoxH * 0.6f)) < 180f)
                     {
                         _state = FoxState.ChaseCursor;
                         _stateTimer = 5f;
@@ -519,75 +645,85 @@ namespace KitsunePet
 
         private void PickNextAutonomousAction()
         {
-            // Keep track of night time for cozy naps
             int hour = DateTime.Now.Hour;
             bool isNight = hour >= 0 && hour < 6;
 
-            int roll = _rng.Next(100);
-            if (_berry != null)
+            if (_berry != null) { _state = FoxState.ChaseBerry; _stateTimer = 12f; return; }
+            if (_butterfly != null) { _state = FoxState.ChaseButterfly; _stateTimer = 12f; return; }
+
+            // If perched on a real open app window, interact visually with it!
+            if (_currentWindowHandle != IntPtr.Zero && _rng.Next(100) < 42)
             {
-                _state = FoxState.ChaseBerry;
-                _stateTimer = 12f;
-                return;
-            }
-            if (_butterfly != null)
-            {
-                _state = FoxState.ChaseButterfly;
-                _stateTimer = 12f;
-                return;
+                if (_currentSurfaceApp == AppKind.Code || _currentSurfaceApp == AppKind.Music ||
+                    _currentSurfaceApp == AppKind.Chat || _currentSurfaceApp == AppKind.Game)
+                {
+                    _state = FoxState.AppInteract;
+                    _stateTimer = _rng.Next(5, 10);
+                    _vx = 0;
+                    return;
+                }
+                else
+                {
+                    // Peek curiously DOWN over the top of the browser/window!
+                    _state = FoxState.WindowPeek;
+                    _stateTimer = _rng.Next(3, 6);
+                    _vx = 0;
+                    return;
+                }
             }
 
-            if (isNight && roll < 22)
+            int roll = _rng.Next(100);
+            if (_scanner.MediaAppDetected && roll < 16)
+            {
+                _currentSurfaceApp = AppKind.Music;
+                _state = FoxState.AppInteract;
+                _stateTimer = _rng.Next(6, 11);
+                _vx = 0;
+            }
+            else if (isNight && roll < 24)
             {
                 _state = FoxState.Sleep;
                 _stateTimer = _rng.Next(10, 22);
                 _vx = 0;
             }
-            else if (_scanner.MediaAppDetected && roll < 20)
+            else if (roll < 38)
             {
-                _state = FoxState.Vibing;
-                _stateTimer = _rng.Next(6, 12);
-                _vx = 0;
-            }
-            else if (roll < 36)
-            {
-                // Walk calmly
+                // Walk freely across ALL monitors!
                 _facingRight = _rng.Next(2) == 0;
-                if (_x < WorkArea.Left + 120) _facingRight = true;
-                if (_x > WorkArea.Right - SpritePx - 120) _facingRight = false;
-                _vx = _facingRight ? _rng.Next(70, 115) : -_rng.Next(70, 115);
+                if (_x < _virtualBounds.Left + 140) _facingRight = true;
+                if (_x > _virtualBounds.Right - FoxW - 140) _facingRight = false;
+                _vx = _facingRight ? _rng.Next(80, 125) : -_rng.Next(80, 125);
                 _state = FoxState.Walk;
-                _stateTimer = _rng.Next(3, 8);
+                _stateTimer = _rng.Next(4, 9);
             }
-            else if (roll < 50)
+            else if (roll < 52)
             {
-                // Playful zoomie run!
+                // Playful zoomies (can cross from Monitor 1 into Monitor 2!)
                 _facingRight = _rng.Next(2) == 0;
-                if (_x < WorkArea.Left + 180) _facingRight = true;
-                if (_x > WorkArea.Right - SpritePx - 180) _facingRight = false;
-                _vx = _facingRight ? _rng.Next(200, 270) : -_rng.Next(200, 270);
+                if (_x < _virtualBounds.Left + 200) _facingRight = true;
+                if (_x > _virtualBounds.Right - FoxW - 200) _facingRight = false;
+                _vx = _facingRight ? _rng.Next(215, 290) : -_rng.Next(215, 290);
                 _state = FoxState.Run;
                 _stateTimer = _rng.Next(2, 5);
-                SpawnDust(_x + SpritePx * 0.5f, _y + SpritePx - 4);
+                SpawnDust(_x + FoxW * 0.5f, _y + FoxH - 4);
             }
-            else if (roll < 64 && TryJumpToWindow(false))
+            else if (roll < 68 && TryJumpToWindow(false))
             {
-                // Jumped onto an open desktop window!
+                // Jumped onto an open window on Monitor 1 or Monitor 2!
             }
-            else if (roll < 75)
+            else if (roll < 78)
             {
-                // Disappear off screen edge & come back later!
+                // Wander off monitor edge and hide for a bit, then peek back!
                 StartGoingToHide();
             }
-            else if (roll < 83)
+            else if (roll < 85)
             {
-                // Spawn a wild butterfly and chase it!
                 SpawnButterfly();
             }
-            else if (roll < 92)
+            else if (roll < 93)
             {
                 _state = FoxState.Sit;
-                _stateTimer = _rng.Next(4, 9);
+                _stateTimer = _rng.Next(4, 8);
                 _vx = 0;
             }
             else
@@ -600,46 +736,38 @@ namespace KitsunePet
 
         private void UpdateProps(float dt)
         {
-            // Berry physics
-            if (_berry != null)
+            if (_berry != null && !_berry.OnGround)
             {
-                if (!_berry.OnGround)
-                {
-                    _berry.Vy += 980f * dt;
-                    _berry.X += _berry.Vx * dt;
-                    _berry.Y += _berry.Vy * dt;
-                    _berry.X = Math.Max(WorkArea.Left + 24, Math.Min(WorkArea.Right - 48, _berry.X));
+                _berry.Vy += 980f * dt;
+                _berry.X += _berry.Vx * dt;
+                _berry.Y += _berry.Vy * dt;
+                _berry.X = Math.Max(_virtualBounds.Left + 24, Math.Min(_virtualBounds.Right - 48, _berry.X));
 
-                    int bSize = 8 * _pixelScale;
-                    float floorY = FindSurfaceBelow(_berry.X + bSize * 0.5f, _berry.Y + bSize);
-                    if (_berry.Y + bSize >= floorY)
-                    {
-                        _berry.Y = floorY - bSize;
-                        _berry.Vy = 0;
-                        _berry.Vx = 0;
-                        _berry.OnGround = true;
-                    }
+                int bSize = 8 * _pixelScale;
+                AppKind dummyApp;
+                IntPtr dummyH;
+                float floorY = FindSurfaceBelow(_berry.X + bSize * 0.5f, _berry.Y + bSize, out dummyApp, out dummyH);
+                if (_berry.Y + bSize >= floorY)
+                {
+                    _berry.Y = floorY - bSize;
+                    _berry.Vy = 0;
+                    _berry.Vx = 0;
+                    _berry.OnGround = true;
                 }
             }
 
-            // Butterfly flight
             if (_butterfly != null)
             {
                 _butterfly.Life -= dt;
-                _butterfly.Phase += dt * 4.2f;
+                _butterfly.Phase += dt * 4.4f;
                 _butterfly.X += _butterfly.SpeedX * dt;
-                _butterfly.Y = _butterfly.BaseY + (float)Math.Sin(_butterfly.Phase) * 34f;
+                _butterfly.Y = _butterfly.BaseY + (float)Math.Sin(_butterfly.Phase) * 32f;
 
-                if (_butterfly.X < WorkArea.Left + 30) { _butterfly.SpeedX = Math.Abs(_butterfly.SpeedX); _butterfly.FacingRight = true; }
-                if (_butterfly.X > WorkArea.Right - 60) { _butterfly.SpeedX = -Math.Abs(_butterfly.SpeedX); _butterfly.FacingRight = false; }
-
-                if (_butterfly.Life <= 0f)
-                {
-                    _butterfly = null;
-                }
+                if (_butterfly.X < _virtualBounds.Left + 30) _butterfly.SpeedX = Math.Abs(_butterfly.SpeedX);
+                if (_butterfly.X > _virtualBounds.Right - 60) _butterfly.SpeedX = -Math.Abs(_butterfly.SpeedX);
+                if (_butterfly.Life <= 0f) _butterfly = null;
             }
 
-            // Particles
             for (int i = _particles.Count - 1; i >= 0; i--)
             {
                 Particle p = _particles[i];
@@ -656,7 +784,7 @@ namespace KitsunePet
             _blinkTimer -= dt;
             if (_blinkTimer < -0.14f) _blinkTimer = 2.6f + (float)_rng.NextDouble() * 3.8f;
 
-            UpdateCursorInteractions(dt);
+            UpdateCursorAndClickThrough(dt);
             UpdateProps(dt);
 
             if (_state != FoxState.Carried && _state != FoxState.Hidden && _state != FoxState.Peeking && _state != FoxState.GoingToHide)
@@ -664,9 +792,9 @@ namespace KitsunePet
                 _stateTimer -= dt;
             }
 
-            float centerX = _x + SpritePx * 0.5f;
-            float feetY = _y + SpritePx;
-            float floorY = FindSurfaceBelow(centerX, feetY);
+            AppKind surfApp;
+            IntPtr surfWin;
+            float floorY = FindSurfaceBelow(_x + FoxW * 0.5f, _y + FoxH, out surfApp, out surfWin);
 
             switch (_state)
             {
@@ -678,19 +806,34 @@ namespace KitsunePet
                     _vy += 1280f * dt;
                     _x += _vx * dt;
                     _y += _vy * dt;
-                    _x = Math.Max(WorkArea.Left, Math.Min(WorkArea.Right - SpritePx, _x));
+                    _x = Math.Max(_virtualBounds.Left, Math.Min(_virtualBounds.Right - FoxW, _x));
                     if (_vy > 0)
                     {
                         _state = FoxState.Fall;
-                        float landY = FindSurfaceBelow(_x + SpritePx * 0.5f, _y + SpritePx);
-                        if (_y + SpritePx >= landY)
+                        AppKind landApp;
+                        IntPtr landWin;
+                        float landY = FindSurfaceBelow(_x + FoxW * 0.5f, _y + FoxH, out landApp, out landWin);
+                        if (_y + FoxH >= landY)
                         {
-                            _y = landY - SpritePx;
+                            _y = landY - FoxH;
                             _vy = 0;
                             _vx = 0;
-                            SpawnDust(_x + SpritePx * 0.5f, landY - 4);
-                            _state = _berry != null ? FoxState.ChaseBerry : (_butterfly != null ? FoxState.ChaseButterfly : FoxState.Idle);
-                            _stateTimer = 1.4f;
+                            _currentSurfaceApp = landApp;
+                            _currentWindowHandle = landWin;
+                            SpawnDust(_x + FoxW * 0.5f, landY - 4);
+                            if (_berry != null) _state = FoxState.ChaseBerry;
+                            else if (_butterfly != null) _state = FoxState.ChaseButterfly;
+                            else if (landWin != IntPtr.Zero && landApp != AppKind.Other)
+                            {
+                                // Immediately react to the app window it just landed on!
+                                _state = FoxState.AppInteract;
+                                _stateTimer = 5.5f;
+                            }
+                            else
+                            {
+                                _state = FoxState.Idle;
+                                _stateTimer = 1.4f;
+                            }
                         }
                     }
                     break;
@@ -698,41 +841,47 @@ namespace KitsunePet
                 case FoxState.Walk:
                 case FoxState.Run:
                     _x += _vx * dt;
-                    if (_x <= WorkArea.Left + 4) { _x = WorkArea.Left + 4; _vx = Math.Abs(_vx); _facingRight = true; }
-                    if (_x >= WorkArea.Right - SpritePx - 4) { _x = WorkArea.Right - SpritePx - 4; _vx = -Math.Abs(_vx); _facingRight = false; }
+                    if (_x <= _virtualBounds.Left + 4) { _x = _virtualBounds.Left + 4; _vx = Math.Abs(_vx); _facingRight = true; }
+                    if (_x >= _virtualBounds.Right - FoxW - 4) { _x = _virtualBounds.Right - FoxW - 4; _vx = -Math.Abs(_vx); _facingRight = false; }
 
-                    // Check if fox walked off the edge of an open window -> gravity fall!
-                    float nextFloor = FindSurfaceBelow(_x + SpritePx * 0.5f, _y + SpritePx);
-                    if (nextFloor > _y + SpritePx + 8f)
+                    AppKind nextApp;
+                    IntPtr nextWin;
+                    float nextFloor = FindSurfaceBelow(_x + FoxW * 0.5f, _y + FoxH, out nextApp, out nextWin);
+                    if (nextFloor > _y + FoxH + 10f)
                     {
+                        // Walked off window edge (or crossed to lower monitor!) -> fall smoothly
+                        if (_currentWindowHandle != IntPtr.Zero && nextWin == IntPtr.Zero) SpawnExclaim();
+                        _currentWindowHandle = IntPtr.Zero;
                         _state = FoxState.Fall;
                         _vy = 0;
                     }
                     else
                     {
-                        _y = nextFloor - SpritePx;
+                        _y = nextFloor - FoxH;
+                        _currentSurfaceApp = nextApp;
+                        _currentWindowHandle = nextWin;
                     }
 
                     if (_state == FoxState.Run && _rng.Next(100) < 12)
                     {
-                        SpawnParticle(_x + (_facingRight ? 6 : SpritePx - 16), _y + SpritePx - 14, -_vx * 0.15f, -15, FoxSprites.GetProp("dust", FoxSprites.DustSprite), 0.35f, Math.Max(2, _pixelScale - 2));
+                        SpawnParticle(_x + (_facingRight ? 8 : FoxW - 18), _y + FoxH - 14, -_vx * 0.15f, -15, FoxSprites.GetProp("dust", FoxSprites.DustSprite), 0.35f, Math.Max(2, _pixelScale - 1));
                     }
                     if (_stateTimer <= 0f) PickNextAutonomousAction();
                     break;
 
                 case FoxState.GoingToHide:
-                    float hideSpeed = 195f;
-                    _x += _hideSide * hideSpeed * dt;
+                    _x += _hideSide * 205f * dt;
                     _facingRight = _hideSide > 0;
-                    float hideFloor = FindSurfaceBelow(_x + SpritePx * 0.5f, _y + SpritePx);
-                    if (hideFloor > _y + SpritePx + 8f) _y = Math.Min(hideFloor - SpritePx, _y + 380f * dt);
-                    else _y = hideFloor - SpritePx;
+                    AppKind ha; IntPtr hw;
+                    float hideFloor = FindSurfaceBelow(_x + FoxW * 0.5f, _y + FoxH, out ha, out hw);
+                    if (hideFloor > _y + FoxH + 8f) _y = Math.Min(hideFloor - FoxH, _y + 380f * dt);
+                    else _y = hideFloor - FoxH;
 
-                    if ((_hideSide < 0 && _x + SpritePx < FullBounds.Left - 12) ||
-                        (_hideSide > 0 && _x > FullBounds.Right + 12))
+                    if ((_hideSide < 0 && _x + FoxW < _virtualBounds.Left - 14) ||
+                        (_hideSide > 0 && _x > _virtualBounds.Right + 14))
                     {
                         _state = FoxState.Hidden;
-                        _stateTimer = _rng.Next(6, 15); // Gone for 6-15 seconds!
+                        _stateTimer = _rng.Next(6, 15);
                     }
                     break;
 
@@ -740,11 +889,15 @@ namespace KitsunePet
                     _stateTimer -= dt;
                     if (_stateTimer <= 0f)
                     {
-                        // Peek out curiously from the screen edge before returning!
+                        // Peek back in on EITHER Monitor 1 or Monitor 2!
+                        Screen[] screens = Screen.AllScreens;
+                        Screen mon = screens[_rng.Next(screens.Length)];
+                        Rectangle mb = mon.Bounds;
+                        Rectangle mw = mon.WorkingArea;
                         _hideSide = _rng.Next(2) == 0 ? -1 : 1;
                         _facingRight = _hideSide < 0;
-                        _x = _hideSide < 0 ? FullBounds.Left - SpritePx * 0.35f : FullBounds.Right - SpritePx * 0.65f;
-                        _y = WorkArea.Bottom - SpritePx - _rng.Next(0, 140);
+                        _x = _hideSide < 0 ? mb.Left - FoxW * 0.28f : mb.Right - FoxW * 0.72f;
+                        _y = mw.Bottom - FoxH - _rng.Next(0, 150);
                         _state = FoxState.Peeking;
                         _stateTimer = 2.6f;
                         RetroAudio.PlayPeek();
@@ -755,41 +908,40 @@ namespace KitsunePet
                     _stateTimer -= dt;
                     if (_stateTimer <= 0f)
                     {
-                        // Hop back onto the desktop!
                         bool fromLeft = _hideSide < 0;
                         _facingRight = fromLeft;
-                        _vx = fromLeft ? 190f : -190f;
+                        _vx = fromLeft ? 200f : -200f;
                         _vy = -260f;
                         _state = FoxState.Jump;
-                        // 35% chance to return chasing a butterfly!
                         if (_rng.Next(100) < 35) SpawnButterfly();
                     }
                     break;
 
                 case FoxState.ChaseCursor:
-                    float dxCur = (_lastCursor.X - SpritePx * 0.5f) - _x;
-                    if (Math.Abs(dxCur) < 34f || _stateTimer <= 0f)
+                    float dxCur = (_lastCursor.X - FoxW * 0.5f) - _x;
+                    if (Math.Abs(dxCur) < 36f || _stateTimer <= 0f)
                     {
                         _vx = 0;
                         _state = FoxState.Sit;
-                        _stateTimer = 4.5f;
+                        _stateTimer = 4.2f;
                     }
                     else
                     {
                         _facingRight = dxCur > 0;
-                        _vx = _facingRight ? 165f : -165f;
+                        _vx = _facingRight ? 175f : -175f;
                         _x += _vx * dt;
-                        float cf = FindSurfaceBelow(_x + SpritePx * 0.5f, _y + SpritePx);
-                        if (cf > _y + SpritePx + 8f) _state = FoxState.Fall;
-                        else _y = cf - SpritePx;
+                        AppKind ca; IntPtr cw;
+                        float cf = FindSurfaceBelow(_x + FoxW * 0.5f, _y + FoxH, out ca, out cw);
+                        if (cf > _y + FoxH + 10f) _state = FoxState.Fall;
+                        else _y = cf - FoxH;
                     }
                     break;
 
                 case FoxState.ChaseBerry:
                     if (_berry == null) { PickNextAutonomousAction(); break; }
-                    float dxB = (_berry.X - SpritePx * 0.45f) - _x;
-                    float dyB = _berry.Y - (_y + SpritePx * 0.6f);
-                    if (Math.Abs(dxB) < 28f && Math.Abs(dyB) < 42f)
+                    float dxB = (_berry.X - FoxW * 0.45f) - _x;
+                    float dyB = _berry.Y - (_y + FoxH * 0.6f);
+                    if (Math.Abs(dxB) < 30f && Math.Abs(dyB) < 44f)
                     {
                         _berry = null;
                         _vx = 0;
@@ -800,16 +952,16 @@ namespace KitsunePet
                     else
                     {
                         _facingRight = dxB > 0;
-                        _vx = _facingRight ? 235f : -235f;
+                        _vx = _facingRight ? 245f : -245f;
                         _x += _vx * dt;
-                        float bf = FindSurfaceBelow(_x + SpritePx * 0.5f, _y + SpritePx);
-                        if (bf > _y + SpritePx + 8f) _state = FoxState.Fall;
-                        else _y = bf - SpritePx;
+                        AppKind ba; IntPtr bw;
+                        float bf = FindSurfaceBelow(_x + FoxW * 0.5f, _y + FoxH, out ba, out bw);
+                        if (bf > _y + FoxH + 10f) _state = FoxState.Fall;
+                        else _y = bf - FoxH;
 
-                        // Jump up if berry landed on a higher window!
-                        if (_berry.OnGround && dyB < -50f && Math.Abs(dxB) < 180f)
+                        if (_berry.OnGround && dyB < -50f && Math.Abs(dxB) < 190f)
                         {
-                            _vy = -(float)Math.Sqrt(2f * 1280f * Math.Min(420f, Math.Abs(dyB) + 90f));
+                            _vy = -(float)Math.Sqrt(2f * 1280f * Math.Min(440f, Math.Abs(dyB) + 90f));
                             _state = FoxState.Jump;
                             RetroAudio.PlayJump();
                         }
@@ -818,25 +970,23 @@ namespace KitsunePet
 
                 case FoxState.ChaseButterfly:
                     if (_butterfly == null) { PickNextAutonomousAction(); break; }
-                    float dxF = (_butterfly.X - SpritePx * 0.4f) - _x;
+                    float dxF = (_butterfly.X - FoxW * 0.4f) - _x;
                     float dyF = _butterfly.Y - _y;
                     _facingRight = dxF > 0;
-                    _vx = _facingRight ? 230f : -230f;
+                    _vx = _facingRight ? 240f : -240f;
                     _x += _vx * dt;
-                    float ff = FindSurfaceBelow(_x + SpritePx * 0.5f, _y + SpritePx);
-                    if (ff > _y + SpritePx + 8f) _state = FoxState.Fall;
-                    else _y = ff - SpritePx;
+                    AppKind fa; IntPtr fw;
+                    float ff = FindSurfaceBelow(_x + FoxW * 0.5f, _y + FoxH, out fa, out fw);
+                    if (ff > _y + FoxH + 10f) _state = FoxState.Fall;
+                    else _y = ff - FoxH;
 
-                    // Playful jump toward butterfly!
-                    if (Math.Abs(dxF) < 75f && dyF < -35f && dyF > -280f && _rng.Next(100) < 14)
+                    if (Math.Abs(dxF) < 78f && dyF < -30f && dyF > -280f && _rng.Next(100) < 14)
                     {
                         _vy = -440f;
                         _state = FoxState.Jump;
                         RetroAudio.PlayJump();
                     }
-
-                    // Caught butterfly!
-                    if (Math.Abs(dxF) < 34f && Math.Abs(dyF) < 42f)
+                    if (Math.Abs(dxF) < 36f && Math.Abs(dyF) < 44f)
                     {
                         _butterfly = null;
                         TriggerPet();
@@ -848,40 +998,45 @@ namespace KitsunePet
                     if (_particleTimer > 0.55f)
                     {
                         _particleTimer = 0f;
-                        SpawnParticle(_x + SpritePx * 0.48f, _y + 6, _rng.Next(-14, 15), -38, FoxSprites.GetProp("heart", FoxSprites.HeartSprite), 0.9f, Math.Max(2, _pixelScale - 1));
+                        SpawnParticle(_x + FoxW * 0.5f, _y + 4, _rng.Next(-14, 15), -38, FoxSprites.GetProp("heart", FoxSprites.HeartSprite), 0.9f, Math.Max(2, _pixelScale));
                     }
                     if (_stateTimer <= 0f) PickNextAutonomousAction();
                     break;
 
                 case FoxState.Sleep:
-                    if (floorY > _y + SpritePx + 8f) { _state = FoxState.Fall; break; }
-                    _y = floorY - SpritePx;
+                    if (floorY > _y + FoxH + 10f) { _state = FoxState.Fall; break; }
+                    _y = floorY - FoxH;
                     _particleTimer += dt;
                     if (_particleTimer > 1.25f)
                     {
                         _particleTimer = 0f;
-                        SpawnParticle(_x + SpritePx * (_facingRight ? 0.72f : 0.18f), _y + SpritePx * 0.25f, 10, -26, FoxSprites.GetProp("zzz", FoxSprites.SleepZSprite), 1.4f, Math.Max(2, _pixelScale - 1));
+                        SpawnParticle(_x + FoxW * (_facingRight ? 0.72f : 0.18f), _y + FoxH * 0.25f, 10, -26, FoxSprites.GetProp("zzz", FoxSprites.SleepZSprite), 1.4f, Math.Max(2, _pixelScale));
                     }
                     if (_stateTimer <= 0f) PickNextAutonomousAction();
                     break;
 
-                case FoxState.Vibing:
-                    if (floorY > _y + SpritePx + 8f) { _state = FoxState.Fall; break; }
-                    _y = floorY - SpritePx;
+                case FoxState.AppInteract:
+                    if (floorY > _y + FoxH + 10f) { SpawnExclaim(); _state = FoxState.Fall; break; }
+                    _y = floorY - FoxH;
                     _particleTimer += dt;
-                    if (_particleTimer > 0.9f)
+                    if (_particleTimer > 0.95f)
                     {
                         _particleTimer = 0f;
-                        SpawnParticle(_x + SpritePx * 0.48f, _y, _rng.Next(-16, 17), -34, FoxSprites.GetProp("music", FoxSprites.MusicNoteSprite), 1.2f, Math.Max(2, _pixelScale - 1));
+                        Bitmap prop = FoxSprites.GetProp("music", FoxSprites.MusicNoteSprite);
+                        if (_currentSurfaceApp == AppKind.Code) prop = FoxSprites.GetProp("code", FoxSprites.CodeTagSprite);
+                        else if (_currentSurfaceApp == AppKind.Chat) prop = FoxSprites.GetProp("chat", FoxSprites.ChatBubbleSprite);
+                        else if (_currentSurfaceApp == AppKind.Game) prop = FoxSprites.GetProp("spark", FoxSprites.GameSparkSprite);
+                        SpawnParticle(_x + FoxW * 0.5f, _y - 4, _rng.Next(-16, 17), -34, prop, 1.2f, Math.Max(2, _pixelScale));
                     }
                     if (_stateTimer <= 0f) PickNextAutonomousAction();
                     break;
 
+                case FoxState.WindowPeek:
                 case FoxState.Idle:
                 case FoxState.Sit:
                 case FoxState.Happy:
-                    if (floorY > _y + SpritePx + 8f) { _state = FoxState.Fall; break; }
-                    _y = floorY - SpritePx;
+                    if (floorY > _y + FoxH + 10f) { SpawnExclaim(); _state = FoxState.Fall; break; }
+                    _y = floorY - FoxH;
                     if (_stateTimer <= 0f) PickNextAutonomousAction();
                     break;
             }
@@ -905,8 +1060,15 @@ namespace KitsunePet
                     return ((int)(_animTime * 12f)) % 2 == 0 ? FoxAnim.Run1 : FoxAnim.Run2;
 
                 case FoxState.Sit:
-                case FoxState.Vibing:
-                    return ((int)(_animTime * (_state == FoxState.Vibing ? 5f : 2.6f))) % 2 == 0 ? FoxAnim.Sit1 : FoxAnim.Sit2;
+                    return ((int)(_animTime * 2.6f)) % 2 == 0 ? FoxAnim.Sit1 : FoxAnim.Sit2;
+
+                case FoxState.AppInteract:
+                    if (_currentSurfaceApp == AppKind.Code || _currentSurfaceApp == AppKind.Chat)
+                        return FoxAnim.PeekDown;
+                    return ((int)(_animTime * 5.2f)) % 2 == 0 ? FoxAnim.Sit1 : FoxAnim.Sit2;
+
+                case FoxState.WindowPeek:
+                    return FoxAnim.PeekDown;
 
                 case FoxState.Sleep:
                     return ((int)(_animTime * 1.4f)) % 2 == 0 ? FoxAnim.Sleep1 : FoxAnim.Sleep2;
@@ -927,7 +1089,7 @@ namespace KitsunePet
                     return FoxAnim.Carried;
 
                 case FoxState.Peeking:
-                    return FoxAnim.Peek;
+                    return FoxAnim.PeekSide;
 
                 default:
                     if (_blinkTimer < 0f) return FoxAnim.IdleBlink;
@@ -943,36 +1105,44 @@ namespace KitsunePet
             g.SmoothingMode = SmoothingMode.None;
             g.Clear(ChromaKey);
 
-            // Draw berry
+            float ox = -_virtualBounds.Left;
+            float oy = -_virtualBounds.Top;
+
             if (_berry != null)
             {
                 Bitmap bBmp = FoxSprites.GetProp("berry", FoxSprites.BerrySprite);
-                g.DrawImage(bBmp, _berry.X, _berry.Y, bBmp.Width * _pixelScale, bBmp.Height * _pixelScale);
+                g.DrawImage(bBmp, _berry.X + ox, _berry.Y + oy, bBmp.Width * _pixelScale, bBmp.Height * _pixelScale);
             }
 
-            // Draw butterfly
             if (_butterfly != null)
             {
                 bool flap = ((int)(_animTime * 14f)) % 2 == 0;
                 Bitmap fBmp = FoxSprites.GetProp(flap ? "bf1" : "bf2", flap ? FoxSprites.Butterfly1 : FoxSprites.Butterfly2);
-                int fw = fBmp.Width * Math.Max(2, _pixelScale - 1);
-                int fh = fBmp.Height * Math.Max(2, _pixelScale - 1);
-                g.DrawImage(fBmp, _butterfly.X, _butterfly.Y, fw, fh);
+                int fw = fBmp.Width * _pixelScale;
+                int fh = fBmp.Height * _pixelScale;
+                g.DrawImage(fBmp, _butterfly.X + ox, _butterfly.Y + oy, fw, fh);
             }
 
-            // Draw pixel fox (invisible when fully Hidden off-screen)
             if (_state != FoxState.Hidden)
             {
                 FoxAnim anim = ResolveCurrentFrame();
                 Bitmap foxBmp = FoxSprites.GetFox(anim, _facingRight);
-                g.DrawImage(foxBmp, _x, _y, SpritePx, SpritePx);
+                g.DrawImage(foxBmp, _x + ox, _y + oy, FoxW, FoxH);
+
+                // Draw cute pixel headphones when vibing to Spotify/YouTube!
+                if (_state == FoxState.AppInteract && _currentSurfaceApp == AppKind.Music)
+                {
+                    Bitmap hp = FoxSprites.GetProp("hp", FoxSprites.HeadphonesOverlay);
+                    float hpX = _x + ox + (_facingRight ? FoxW * 0.37f : FoxW * 0.25f);
+                    float hpY = _y + oy + FoxH * 0.16f;
+                    g.DrawImage(hp, hpX, hpY, hp.Width * _pixelScale, hp.Height * _pixelScale);
+                }
             }
 
-            // Draw crisp pixel particles (hearts, Zzz, music notes, dust, !)
             for (int i = 0; i < _particles.Count; i++)
             {
                 Particle p = _particles[i];
-                g.DrawImage(p.Sprite, p.X, p.Y, p.Sprite.Width * p.Scale, p.Sprite.Height * p.Scale);
+                g.DrawImage(p.Sprite, p.X + ox, p.Y + oy, p.Sprite.Width * p.Scale, p.Sprite.Height * p.Scale);
             }
         }
 
